@@ -60,7 +60,10 @@ inline int horizon_for(const LeeCarter& lc, int age0) {
 
 // Survival probabilities S[0..H] of a life aged age0 along k_path[0..H-1],
 // where k_path[h - 1] is the period index of projection year h.
+// For a zero-year projection, only S[0] is needed.
 inline void cohort_survival(const LeeCarter& lc, int age0, const double* k_path, int horizon, double* S) {
+    if (S == nullptr || (horizon > 0 && k_path == nullptr))
+        throw std::invalid_argument("cohort survival requires an output buffer and a period-index path for positive horizons");
     S[0] = 1.0;
     for (int h = 1; h <= horizon; ++h) S[h] = S[h - 1] * (1.0 - lc.death_probability(age0 + h - 1, k_path[h - 1]));
 }

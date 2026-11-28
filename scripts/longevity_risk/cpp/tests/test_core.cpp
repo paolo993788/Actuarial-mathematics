@@ -179,6 +179,12 @@ void test_lee_carter_basics() {
     CHECK(lr::horizon_for(lc, 110) == 1);
     CHECK(throws_invalid_argument([&] { lr::horizon_for(lc, 59); }));
     CHECK(throws_invalid_argument([&] { lr::horizon_for(lc, 111); }));
+    const double k = -25.0;
+    double survival[2] = {};
+    CHECK(throws_invalid_argument([&] { lr::cohort_survival(lc, 65, &k, 1, nullptr); }));
+    CHECK(throws_invalid_argument([&] { lr::cohort_survival(lc, 65, nullptr, 1, survival); }));
+    lr::cohort_survival(lc, 65, nullptr, 0, survival);
+    CHECK(survival[0] == 1.0);
     lr::LeeCarter bad = lc;
     bad.bx.pop_back();
     CHECK(throws_invalid_argument([&] { bad.validate(); }));
