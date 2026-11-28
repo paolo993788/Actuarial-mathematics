@@ -1,13 +1,6 @@
 # Actuarial Mathematics
 
 [![CI](https://github.com/paolo993788/Actuarial-mathematics/actions/workflows/ci.yml/badge.svg)](https://github.com/paolo993788/Actuarial-mathematics/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
-![C++](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
-![R](https://img.shields.io/badge/R-4.2%2B-276DC3?logo=r&logoColor=white)
-![pybind11](https://img.shields.io/badge/bindings-pybind11-5C6BC0)
-![Tests](https://img.shields.io/badge/tests-pytest-0A9EDC?logo=pytest&logoColor=white)
-![Data](https://img.shields.io/badge/data-Eurostat%20%7C%20ECB-2E7D32)
-![License](https://img.shields.io/badge/license-MIT-lightgrey)
 
 **Life insurance and pension mathematics with stochastic mortality: Lee-Carter and multi-population projections on official Eurostat data, a C++ Monte Carlo engine for annuity portfolios, Solvency II valuation and capital, and index-based longevity hedging.**
 
@@ -22,11 +15,13 @@ Results on official data: Eurostat deaths and population for Italy, 1992-2024 (a
 | Pension buy-in pricing (case study) | Quote for an Italian pension fund with 1,500 pensioners (illustrative membership): cohort mortality basis, Smith-Wilson curve, best estimate and duration, standard-formula SCR (longevity, expense, interest rate, operational), cost-of-capital risk margin, premium with a shareholder hurdle rate, internal-model cross-check, sensitivities and a board summary | Premium 106.9% of the best estimate (EUR 410 million for EUR 28 million of annual pensions), 1.12 times the fund's period-table book value, the gap being mostly future mortality improvements; SCR 7.0% and risk margin 4.2% of the best estimate; indexing pensions by 2% a year would add 23.5% to the premium |
 | Longevity hedging with a European index (case study) | Li-Lee multi-population model for Italy and 12 Western European countries (Poisson, two stages), mean-reverting national deviations, out-of-sample backtest against independent Lee-Carter models, q-forward hedges of an Italian annuity on six population indices with calibration and test scenarios, sampling risk by fund size | The European common factor explains 93% of Italy's mortality variation and Italy's own deviation has a half-life under 3 years; the coherent model forecasts Italy better out of sample (RMSE of log rates 0.047 against 0.068); a q-forward on a 12-country index removes 85% of the 99.5% VaR against 87% for an Italian index, but only 68% if national deviations are permanent; with 1,000 pensioners at most about half of the VaR can be hedged with any index |
 | Mortality projection | Poisson Lee-Carter by sex on Eurostat deaths and population, pandemic years excluded, deviance diagnostics, out-of-sample backtest of forecast intervals, period versus cohort life expectancy | Mortality at 65 improves by about 2.6% a year for men and 1.6% for women; life expectancy at 65 in 2024 is 19.8 years for men and 22.8 for women on a period basis, 21.4 and 24.4 on a cohort basis; including 2020-2022 would raise the estimated trend volatility by 76% for men; the 95% forecast intervals contain all ten out-of-sample years |
-| Longevity capital | Run-off and one-year value at risk (re-estimation of the trend, Richards et al. 2014) against the 20% Solvency II longevity shock, by age and interest-rate level; pooling of idiosyncratic risk | For a male annuitant aged 65 the standard-formula shock costs 5.5% of the best estimate, against 4.4% for the run-off 99.5% VaR and 1.7% for the one-year VaR: the standard formula is prudent from 65 upwards (13.4% against 2.4% at 85), but not at 55, where the run-off VaR (3.9%) exceeds the shock (3.5%) |
+| Longevity capital | Run-off and one-year value at risk (re-estimation of the trend, Richards et al. 2014) against the 20% Solvency II longevity shock, by age and interest-rate level; pooling of idiosyncratic risk | For a male annuitant aged 65 the standard-formula shock costs 5.5% of the best estimate, against 4.4% for the run-off 99.5% VaR and 1.7% for the one-year VaR: the standard-formula result exceeds the run-off VaR at ages 65, 75 and 85 in this experiment (13.4% against 2.4% at 85). At age 55 the run-off VaR is 3.9%, compared with a 3.5% standard-formula result |
 | Discounting | ECB AAA yield curve extrapolated with the Smith-Wilson method and EIOPA convergence criterion | Convergence to the 3.30% ultimate forward rate within 1 basis point at 60 years |
-| Engineering | C++17 engine with portable, thread-independent random streams, NumPy reference implementations | 100,000 portfolio scenarios with 1,500 simulated lifetimes each in about 3 seconds on four cores; 48 Python tests against closed forms, exact moments and NumPy references; 100 C++ checks built with warnings as errors and run under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer; CI on every pull request, including an offline run of every notebook; pinned lock file |
+| Engineering | C++17 engine with portable, thread-independent random streams, NumPy reference implementations | 100,000 portfolio scenarios with 1,500 simulated lifetimes each in about 3 seconds on four cores; Python tests against closed forms, exact moments and NumPy references; 100 C++ checks built with warnings as errors and run under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer; CI on every pull request, including an offline run of every Python notebook; pinned lock file |
 
 ## Charts
+
+Mortality observations come from Eurostat. Future life expectancy, annuity capital and hedge effectiveness are model estimates conditional on the mortality, discounting and portfolio assumptions.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/figures/mortality_rates-dark.png">
@@ -49,6 +44,8 @@ Results on official data: Eurostat deaths and population for Italy, 1992-2024 (a
 </picture>
 
 The charts are drawn by `python -m longevity_risk.readme_figures` with the same data, model and seeds as the notebooks (light and dark variants in `docs/figures/`).
+
+[Figure generation and provenance](docs/figure-style.md#reproducing-the-figures)
 
 ## Catalogue
 
@@ -131,7 +128,7 @@ Implemented: survival models and life tables, financial mathematics of annuities
 
 ## Development workflow
 
-Changes follow the [publishing workflow](docs/publishing.md). Every pull request runs the [CI workflow](.github/workflows/ci.yml): lint, the Python tests on Python 3.10-3.12, the C++ tests with GCC and Clang and under sanitizers, and every notebook offline on synthetic data. The [`CLAUDE.md`](CLAUDE.md) file provides project instructions for [Claude Code](https://claude.com/claude-code), so that AI-assisted contributions meet the same standards.
+Changes follow the [publishing workflow](docs/publishing.md). Every pull request runs the [CI workflow](.github/workflows/ci.yml): lint, the Python tests on Python 3.10-3.12, the C++ tests with GCC and Clang and under sanitizers, and every Python notebook offline on synthetic data. The [`CLAUDE.md`](CLAUDE.md) file provides project instructions for [Claude Code](https://claude.com/claude-code), so that AI-assisted contributions meet the same standards.
 
 ## Disclaimer
 
