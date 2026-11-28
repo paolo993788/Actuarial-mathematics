@@ -40,7 +40,7 @@ Mortality observations come from Eurostat. Future life expectancy, annuity capit
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/figures/index_hedge-dark.png">
-  <img alt="Share of the 99.5% value at risk of an annuity to Italian men aged 65 removed by a 10-year q-forward at age 75 on five population indices. With coherent national deviations: Italy 87%, 12 European peers 85%, France 85%, Germany 71%, Netherlands 57%. With permanent national deviations: Italy 51%, European peers 68%, France 68%, Germany 52%, Netherlands 30%." src="docs/figures/index_hedge-light.png">
+  <img alt="Share of the 99.5% value at risk of an annuity to Italian men aged 65 removed by a 10-year q-forward at age 75 on five population indices. With coherent national deviations: Italy 87%, 12 European peers 85%, France 86%, Germany 71%, Netherlands 57%. With permanent national deviations: Italy 51%, European peers 68%, France 68%, Germany 52%, Netherlands 31%." src="docs/figures/index_hedge-light.png">
 </picture>
 
 The charts are drawn by `python -m longevity_risk.readme_figures` with the same data, model and seeds as the notebooks (light and dark variants in `docs/figures/`).
