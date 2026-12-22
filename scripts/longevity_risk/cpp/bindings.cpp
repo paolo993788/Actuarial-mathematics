@@ -10,13 +10,13 @@
 
 namespace py = pybind11;
 using DoubleArray = py::array_t<double, py::array::c_style | py::array::forcecast>;
+using IntArray = py::array_t<int, py::array::c_style | py::array::forcecast>;
 
 namespace {
 
-std::vector<double> to_vector(const DoubleArray& a) {
-    const auto buf = a.request();
-    const double* ptr = static_cast<const double*>(buf.ptr);
-    return std::vector<double>(ptr, ptr + buf.size);
+template <class T>
+std::vector<T> to_vector(const py::array_t<T, py::array::c_style | py::array::forcecast>& a) {
+    return std::vector<T>(a.data(), a.data() + a.size());
 }
 
 py::array_t<double> to_array(const std::vector<double>& v) {
@@ -39,15 +39,16 @@ lr::LeeCarter make_model(int age_min, const DoubleArray& ax, const DoubleArray& 
     return lc;
 }
 
-}  // namespace
-
-std::vector<int> to_int_vector(const py::array_t<int, py::array::c_style | py::array::forcecast>& a) {
-    const auto buf = a.request();
-    const int* ptr = static_cast<const int*>(buf.ptr);
-    return std::vector<int>(ptr, ptr + buf.size);
+py::dict one_year_dict(const lr::OneYearRecalibration& res) {
+    py::dict d;
+    d["best_estimate"] = res.best_estimate;
+    d["value"] = to_array(res.value);
+    d["k_next"] = to_array(res.k_next);
+    d["drift_next"] = to_array(res.drift_next);
+    return d;
 }
 
-using IntArray = py::array_t<int, py::array::c_style | py::array::forcecast>;
+}  // namespace
 
 PYBIND11_MODULE(_core, m) {
     m.doc() = "C++ Lee-Carter simulation and life annuity valuation engine for longevity_risk.";
@@ -107,12 +108,7 @@ PYBIND11_MODULE(_core, m) {
                 py::gil_scoped_release release;
                 res = lr::one_year_recalibration(lc, k_first, n_increments, age0, v, n_scenarios, seed, n_threads);
             }
-            py::dict d;
-            d["best_estimate"] = res.best_estimate;
-            d["value"] = to_array(res.value);
-            d["k_next"] = to_array(res.k_next);
-            d["drift_next"] = to_array(res.drift_next);
-            return d;
+            return one_year_dict(res);
         },
         py::arg("age_min"), py::arg("ax"), py::arg("bx"), py::arg("k_last"), py::arg("drift"), py::arg("sigma"),
         py::arg("drift_se"), py::arg("k_first"), py::arg("n_increments"), py::arg("age0"), py::arg("discount"),
@@ -125,7 +121,7 @@ PYBIND11_MODULE(_core, m) {
            double drift_se, const IntArray& ages, const DoubleArray& amounts, const DoubleArray& discount,
            long long n_scenarios, bool idiosyncratic, std::uint64_t seed, int n_threads) {
             const lr::LeeCarter lc = make_model(age_min, ax, bx, k_last, drift, sigma, drift_se);
-            const auto a = to_int_vector(ages);
+            const auto a = to_vector(ages);
             const auto w = to_vector(amounts), v = to_vector(discount);
             lr::PortfolioSimulation res;
             {
@@ -148,20 +144,32 @@ PYBIND11_MODULE(_core, m) {
            double drift_se, double k_first, int n_increments, const IntArray& ages, const DoubleArray& amounts,
            const DoubleArray& discount, long long n_scenarios, std::uint64_t seed, int n_threads) {
             const lr::LeeCarter lc = make_model(age_min, ax, bx, k_last, drift, sigma, drift_se);
-            const auto a = to_int_vector(ages);
+            const auto a = to_vector(ages);
             const auto w = to_vector(amounts), v = to_vector(discount);
             lr::OneYearRecalibration res;
             {
                 py::gil_scoped_release release;
                 res = lr::portfolio_one_year(lc, k_first, n_increments, a, w, v, n_scenarios, seed, n_threads);
             }
-            py::dict d;
-            d["best_estimate"] = res.best_estimate;
-            d["value"] = to_array(res.value);
-            return d;
+            return one_year_dict(res);
         },
         py::arg("age_min"), py::arg("ax"), py::arg("bx"), py::arg("k_last"), py::arg("drift"), py::arg("sigma"),
         py::arg("drift_se"), py::arg("k_first"), py::arg("n_increments"), py::arg("ages"), py::arg("amounts"),
         py::arg("discount"), py::arg("n_scenarios"), py::arg("seed") = 12345, py::arg("n_threads") = 0,
         "One-year longevity trend risk of a portfolio of annuities (same scenarios for every member).");
+
+    m.def(
+        "one_year_value",
+        [](int age_min, const DoubleArray& ax, const DoubleArray& bx, double k_first, int n_increments,
+           const IntArray& ages, const DoubleArray& amounts, const DoubleArray& discount, const DoubleArray& k_next) {
+            const lr::LeeCarter lc = make_model(age_min, ax, bx, 0.0, 0.0, 0.0, 0.0);
+            const auto v = to_vector(discount);
+            const lr::PortfolioGroups g = lr::one_year_groups(lc, n_increments, to_vector(ages), to_vector(amounts), v);
+            std::vector<double> value;
+            for (double k : to_vector(k_next)) value.push_back(lr::one_year_value(lc, k_first, n_increments, g, v, k));
+            return to_array(value);
+        },
+        py::arg("age_min"), py::arg("ax"), py::arg("bx"), py::arg("k_first"), py::arg("n_increments"), py::arg("ages"),
+        py::arg("amounts"), py::arg("discount"), py::arg("k_next"),
+        "Value of a portfolio of annuities after one year for given values of the next period index.");
 }

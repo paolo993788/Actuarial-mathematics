@@ -37,6 +37,21 @@ def test_portfolio_one_year_is_the_weighted_sum_of_members(model, discount):
     np.testing.assert_allclose(port["value"], expected, rtol=1e-12)
 
 
+def test_exact_portfolio_quantile(model, discount):
+    # Two sexes with calibration periods of the same length: the simulation drives them with the same scenarios.
+    D, E, _ = synthetic.deaths_and_exposures(seed=32, drift=-1.0, log_level=-0.4)
+    models = {"M": model, "F": sim.ProjectionModel.from_fit(lc.fit_poisson(D, E))}
+    members = synthetic.pensioners(n=200, seed=6)
+    level, n = 0.995, 100_000
+    _, values = portfolio.one_year_values(models, members, discount, n, seed=7, indexation=0.01)
+    exact = portfolio.one_year_quantile(models, members, discount, level, indexation=0.01)
+    assert abs((values <= exact).mean() - level) < 4 * np.sqrt(level * (1 - level) / n)
+    single = members.iloc[:1]
+    age, pension, m = int(single["age"].iloc[0]), single["pension"].iloc[0], models[single["sex"].iloc[0]]
+    assert portfolio.one_year_quantile(models, single, discount) == pytest.approx(
+        pension * sim.one_year_quantile(m, age, discount), rel=1e-13)
+
+
 def test_cash_flows_reproduce_best_estimates(model, discount):
     members = pd.DataFrame({"sex": ["M", "M", "M"], "age": [60, 75, 75], "pension": [10_000.0, 8_000.0, 4_000.0]})
     cf = portfolio.expected_cash_flows({"M": model}, members, horizon=70)

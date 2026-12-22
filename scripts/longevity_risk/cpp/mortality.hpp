@@ -16,8 +16,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -44,12 +47,14 @@ struct LeeCarter {
         if (!(sigma >= 0.0) || !(drift_se >= 0.0)) throw std::invalid_argument("sigma and drift_se must be non-negative");
     }
 
-    // One-year death probability at an integer age for period index k.
-    double death_probability(int age, double k) const {
-        if (age >= omega()) return 1.0;
+    // One-year survival probability p = exp(-m) at an integer age for period index k; 0 from the closing age.
+    double survival_probability(int age, double k) const {
+        if (age >= omega()) return 0.0;
         const std::size_t i = static_cast<std::size_t>(age - age_min);
-        return 1.0 - std::exp(-std::exp(ax[i] + bx[i] * k));
+        return std::exp(-std::exp(ax[i] + bx[i] * k));
     }
+
+    double death_probability(int age, double k) const { return 1.0 - survival_probability(age, k); }
 };
 
 // Number of projection years until the table closes for a life aged age0.
@@ -65,12 +70,67 @@ inline void cohort_survival(const LeeCarter& lc, int age0, const double* k_path,
     if (S == nullptr || (horizon > 0 && k_path == nullptr))
         throw std::invalid_argument("cohort survival requires an output buffer and a period-index path for positive horizons");
     S[0] = 1.0;
-    for (int h = 1; h <= horizon; ++h) S[h] = S[h - 1] * (1.0 - lc.death_probability(age0 + h - 1, k_path[h - 1]));
+    for (int h = 1; h <= horizon; ++h) S[h] = S[h - 1] * lc.survival_probability(age0 + h - 1, k_path[h - 1]);
 }
 
 inline double annuity_due(const double* S, const double* discount, int horizon) {
     double value = 0.0;
     for (int t = 0; t < horizon; ++t) value += S[t] * discount[t];
+    return value;
+}
+
+// Period index of one scenario: the drift is drawn from N(d, drift_se^2) when drift_se > 0 (parameter
+// uncertainty), then k follows the random walk.
+inline void simulate_period_index(const LeeCarter& lc, Xoshiro256& rng, std::vector<double>& k) {
+    const double drift = lc.drift + lc.drift_se * rng.normal();
+    double kt = lc.k_last;
+    for (double& value : k) value = (kt += drift + lc.sigma * rng.normal());
+}
+
+// Curtate lifetimes by inversion of the survival function: K is the number of t in 1..H with S(t) > u, so that
+// P(K >= t) = S(t). A guide table (Chen and Asau, 1974) holds the smallest K of each of 64 equal cells of u;
+// starting from there, a draw needs about one comparison where a binary search needs six.
+class LifetimeSampler {
+public:
+    // `survival` holds S(0..horizon) with S(horizon) = 0 (closed table) and must outlive the sampler.
+    void reset(const double* survival, int horizon) {
+        survival_ = survival;
+        int k = 0;
+        for (std::size_t cell = cells; cell-- > 0;) {
+            const double upper = static_cast<double>(cell + 1) / static_cast<double>(cells);
+            while (k < horizon && survival[k + 1] >= upper) ++k;
+            start_[cell] = k;
+        }
+    }
+
+    std::size_t operator()(double u) const {
+        int k = start_[static_cast<std::size_t>(u * static_cast<double>(cells))];
+        while (survival_[k + 1] > u) ++k;  // ends at the latest at the closing age, where S = 0
+        return static_cast<std::size_t>(k);
+    }
+
+private:
+    static constexpr std::size_t cells = 64;
+    const double* survival_ = nullptr;
+    std::array<int, cells + 1> start_{};  // the last entry serves u = 1, which a rounded uniform variate can reach
+};
+
+// Calls fn(s, work) for each scenario s. Scenarios run in blocks that reuse one copy of the work arrays; every
+// scenario has its own random stream, so the results depend neither on the blocks nor on the number of threads.
+template <class Work, class Fn>
+void for_each_scenario(std::size_t n, int n_threads, const Work& prototype, Fn&& fn) {
+    constexpr std::size_t block = 128;
+    parallel_for((n + block - 1) / block, n_threads, [&](std::size_t b) {
+        Work work = prototype;
+        for (std::size_t s = b * block, end = std::min(n, s + block); s < end; ++s) fn(s, work);
+    });
+}
+
+// Present values of an annuity certain: value[k] = sum_{t=0}^{k} v(t), the payments to a life with curtate lifetime k.
+inline std::vector<double> cumulative_discount(const std::vector<double>& discount, int horizon) {
+    if (static_cast<int>(discount.size()) < horizon) throw std::invalid_argument("discount factors must cover the whole horizon");
+    std::vector<double> value(horizon);
+    std::partial_sum(discount.begin(), discount.begin() + horizon, value.begin());
     return value;
 }
 
@@ -82,22 +142,15 @@ struct AnnuitySimulation {
     std::vector<double> k_paths;          // (scenario, year) if requested
 };
 
-// Monte Carlo valuation of a life annuity-due of 1 per year.
-// Scenario s uses its own random stream (seed, s): the drift is drawn from
-// N(d, drift_se^2) when drift_se > 0 (parameter uncertainty), then the path
-// of k is simulated. With n_lives > 0 the curtate lifetime K of each life is
-// drawn by inversion, P(K >= t) = S(t), and the portfolio PV per policy is
-// the average of sum_{t=0}^{K} v(t).
+// Monte Carlo valuation of a life annuity-due of 1 per year. Scenario s uses its own random stream (seed, s). With
+// n_lives > 0 the portfolio PV per policy is the average of sum_{t=0}^{K} v(t) over the simulated lifetimes K.
 inline AnnuitySimulation simulate_annuity(const LeeCarter& lc, int age0, const std::vector<double>& discount,
                                           long long n_scenarios, long long n_lives, std::uint64_t seed,
                                           int n_threads = 0, bool keep_paths = false) {
     lc.validate();
     const int H = horizon_for(lc, age0);
-    if (static_cast<int>(discount.size()) < H) throw std::invalid_argument("discount factors must cover the whole horizon");
+    const std::vector<double> cum_v = cumulative_discount(discount, H);
     if (n_scenarios < 1 || n_lives < 0) throw std::invalid_argument("need n_scenarios >= 1 and n_lives >= 0");
-    std::vector<double> cum_v(H);
-    double acc = 0.0;
-    for (int t = 0; t < H; ++t) cum_v[t] = (acc += discount[t]);
 
     AnnuitySimulation out;
     out.horizon = H;
@@ -107,89 +160,26 @@ inline AnnuitySimulation simulate_annuity(const LeeCarter& lc, int age0, const s
     if (n_lives > 0) out.pv_portfolio.assign(n, 0.0);
     if (keep_paths) out.k_paths.assign(n * H, 0.0);
 
-    parallel_for(n, n_threads, [&](std::size_t s) {
+    struct Work {
+        std::vector<double> k, S;
+        LifetimeSampler lifetime;
+    };
+    for_each_scenario(n, n_threads, Work{std::vector<double>(H), std::vector<double>(H + 1), {}}, [&](std::size_t s, Work& w) {
         Xoshiro256 rng(seed, s);
-        std::vector<double> k(H), S(H + 1);
-        const double drift = lc.drift + lc.drift_se * rng.normal();
-        double kt = lc.k_last;
-        for (int h = 0; h < H; ++h) {
-            kt += drift + lc.sigma * rng.normal();
-            k[h] = kt;
-        }
-        cohort_survival(lc, age0, k.data(), H, S.data());
-        out.pv_systematic[s] = annuity_due(S.data(), discount.data(), H);
-        double e = 0.0;
-        for (int t = 1; t <= H; ++t) e += S[t];
-        out.life_expectancy[s] = e;
-        if (keep_paths) std::copy(k.begin(), k.end(), out.k_paths.begin() + s * H);
+        simulate_period_index(lc, rng, w.k);
+        cohort_survival(lc, age0, w.k.data(), H, w.S.data());
+        out.pv_systematic[s] = annuity_due(w.S.data(), discount.data(), H);
+        out.life_expectancy[s] = std::accumulate(w.S.begin() + 1, w.S.end(), 0.0);
+        if (keep_paths) std::copy(w.k.begin(), w.k.end(), out.k_paths.begin() + s * H);
         if (n_lives > 0) {
+            w.lifetime.reset(w.S.data(), H);
             double total = 0.0;
-            const auto first = S.begin() + 1, last = S.end();
-            for (long long i = 0; i < n_lives; ++i) {
-                const double u = rng.uniform();
-                // K = number of t in 1..H with S(t) > u (S is non-increasing and S(H) = 0).
-                const auto it = std::partition_point(first, last, [u](double surv) { return surv > u; });
-                total += cum_v[static_cast<std::size_t>(it - first)];
-            }
+            for (long long i = 0; i < n_lives; ++i) total += cum_v[w.lifetime(rng.uniform())];
             out.pv_portfolio[s] = total / static_cast<double>(n_lives);
         }
     });
     return out;
 }
-
-struct OneYearRecalibration {
-    double best_estimate = 0.0;       // value at time 0 with the central projection
-    std::vector<double> value;        // value at time 0 after one simulated year and re-estimation of the drift
-    std::vector<double> k_next;       // simulated k_{T+1}
-    std::vector<double> drift_next;   // re-estimated drift
-};
-
-// One-year view of longevity trend risk (Richards, Currie and Ritchie, 2014):
-// simulate the next year's period index, re-estimate the random-walk drift
-// with the extra observation, d' = (k_{T+1} - k_first) / (n + 1), and revalue
-// the annuity with the updated central projection. The value at time 0 is
-//     X = v(0) + p_{x0}(k_{T+1}) * sum_{j >= 0} S'(j) v(1 + j),
-// where S' is the survival of the life aged x0 + 1 under k_{T+1} + (h - 1) d'.
-// The central projection of the best estimate is k_{T+h} = k_T + h d.
-inline OneYearRecalibration one_year_recalibration(const LeeCarter& lc, double k_first, int n_increments, int age0,
-                                                   const std::vector<double>& discount, long long n_scenarios,
-                                                   std::uint64_t seed, int n_threads = 0) {
-    lc.validate();
-    const int H = horizon_for(lc, age0);
-    if (H < 2) throw std::invalid_argument("age0 must be below the closing age");
-    if (static_cast<int>(discount.size()) < H) throw std::invalid_argument("discount factors must cover the whole horizon");
-    if (n_increments < 1 || n_scenarios < 1) throw std::invalid_argument("need n_increments >= 1 and n_scenarios >= 1");
-
-    OneYearRecalibration out;
-    {
-        std::vector<double> k(H), S(H + 1);
-        for (int h = 0; h < H; ++h) k[h] = lc.k_last + (h + 1) * lc.drift;
-        cohort_survival(lc, age0, k.data(), H, S.data());
-        out.best_estimate = annuity_due(S.data(), discount.data(), H);
-    }
-    const std::size_t n = static_cast<std::size_t>(n_scenarios);
-    out.value.assign(n, 0.0);
-    out.k_next.assign(n, 0.0);
-    out.drift_next.assign(n, 0.0);
-    parallel_for(n, n_threads, [&](std::size_t s) {
-        Xoshiro256 rng(seed, s);
-        const double drift = lc.drift + lc.drift_se * rng.normal();
-        const double k1 = lc.k_last + drift + lc.sigma * rng.normal();
-        const double new_drift = (k1 - k_first) / (n_increments + 1.0);
-        const double p = 1.0 - lc.death_probability(age0, k1);
-        // Future survival of the life aged age0 + 1, projection years T + 2, T + 3, ...
-        std::vector<double> k(H - 1), S(H);
-        for (int j = 0; j < H - 1; ++j) k[j] = k1 + (j + 1) * new_drift;
-        cohort_survival(lc, age0 + 1, k.data(), H - 1, S.data());
-        double future = 0.0;
-        for (int j = 0; j < H - 1; ++j) future += S[j] * discount[j + 1];
-        out.value[s] = discount[0] + p * future;
-        out.k_next[s] = k1;
-        out.drift_next[s] = new_drift;
-    });
-    return out;
-}
-
 
 // ---------------------------------------------------------------------------
 // Portfolios of annuitants with different ages and annual amounts.
@@ -222,77 +212,136 @@ struct PortfolioSimulation {
     std::vector<double> pv_realised;    // with simulated individual lifetimes (if requested)
 };
 
-// Scenario s draws the drift and the path of k exactly as simulate_annuity
-// (same random stream), so a single-member portfolio reproduces it. Members
-// share the scenario (systematic risk); with `idiosyncratic` each member's
-// curtate lifetime is then drawn by inversion.
+// Scenario s draws the drift and the path of k exactly as simulate_annuity (same random stream), so a single-member
+// portfolio reproduces it. Members share the scenario (systematic risk); with `idiosyncratic` each member's curtate
+// lifetime is then drawn by inversion.
 inline PortfolioSimulation simulate_portfolio(const LeeCarter& lc, const std::vector<int>& ages, const std::vector<double>& amounts,
                                               const std::vector<double>& discount, long long n_scenarios, bool idiosyncratic,
                                               std::uint64_t seed, int n_threads = 0) {
     lc.validate();
     const PortfolioGroups g = group_by_age(lc, ages, amounts);
     const int H_max = horizon_for(lc, g.ages.front());
-    if (static_cast<int>(discount.size()) < H_max) throw std::invalid_argument("discount factors must cover the whole horizon");
-    std::vector<double> cum_v(H_max);
-    double acc = 0.0;
-    for (int t = 0; t < H_max; ++t) cum_v[t] = (acc += discount[t]);
+    const std::vector<double> cum_v = cumulative_discount(discount, H_max);
+    if (n_scenarios < 1) throw std::invalid_argument("need n_scenarios >= 1");
 
     PortfolioSimulation out;
-    const std::size_t n = static_cast<std::size_t>(n_scenarios);
+    const std::size_t n = static_cast<std::size_t>(n_scenarios), n_ages = g.ages.size();
     out.pv_systematic.assign(n, 0.0);
     if (idiosyncratic) out.pv_realised.assign(n, 0.0);
-    parallel_for(n, n_threads, [&](std::size_t s) {
+
+    struct Work {
+        std::vector<double> k, S;  // S holds one survival curve per age, each of H_max + 1 values
+        std::vector<LifetimeSampler> lifetime;
+    };
+    const std::size_t stride = static_cast<std::size_t>(H_max) + 1;
+    const Work prototype{std::vector<double>(H_max), std::vector<double>(n_ages * stride), std::vector<LifetimeSampler>(n_ages)};
+    for_each_scenario(n, n_threads, prototype, [&](std::size_t s, Work& w) {
         Xoshiro256 rng(seed, s);
-        std::vector<double> k(H_max);
-        const double drift = lc.drift + lc.drift_se * rng.normal();
-        double kt = lc.k_last;
-        for (int h = 0; h < H_max; ++h) {
-            kt += drift + lc.sigma * rng.normal();
-            k[h] = kt;
-        }
-        std::vector<std::vector<double>> S(g.ages.size());
+        simulate_period_index(lc, rng, w.k);
         double systematic = 0.0;
-        for (std::size_t j = 0; j < g.ages.size(); ++j) {
+        for (std::size_t j = 0; j < n_ages; ++j) {
             const int H = horizon_for(lc, g.ages[j]);
-            S[j].resize(H + 1);
-            cohort_survival(lc, g.ages[j], k.data(), H, S[j].data());
-            systematic += g.totals[j] * annuity_due(S[j].data(), discount.data(), H);
+            double* S = w.S.data() + j * stride;
+            cohort_survival(lc, g.ages[j], w.k.data(), H, S);
+            systematic += g.totals[j] * annuity_due(S, discount.data(), H);
+            if (idiosyncratic) w.lifetime[j].reset(S, H);
         }
         out.pv_systematic[s] = systematic;
         if (idiosyncratic) {
             double realised = 0.0;
-            for (std::size_t i = 0; i < ages.size(); ++i) {
-                const std::vector<double>& Sj = S[g.group[i]];
-                const double u = rng.uniform();
-                const auto it = std::partition_point(Sj.begin() + 1, Sj.end(), [u](double surv) { return surv > u; });
-                realised += amounts[i] * cum_v[static_cast<std::size_t>(it - (Sj.begin() + 1))];
-            }
+            for (std::size_t i = 0; i < ages.size(); ++i) realised += amounts[i] * cum_v[w.lifetime[g.group[i]](rng.uniform())];
             out.pv_realised[s] = realised;
         }
     });
     return out;
 }
 
-// One-year view for a portfolio: the value of each member follows
-// one_year_recalibration with the same random stream, so the portfolio value
-// is sum_i amount_i * X_{x_i} scenario by scenario.
+// ---------------------------------------------------------------------------
+// One-year view of longevity trend risk (Richards, Currie and Ritchie, 2014): the next year's period index k_{T+1} is
+// observed, the random-walk drift is re-estimated with the extra observation, d' = (k_{T+1} - k_first) / (n + 1), and
+// the liability is revalued with the updated central projection.
+
+// Value at time 0 of an annuity-due of 1 per year after the observation of k_{T+1} = k_next:
+//     X = v(0) + p_{x0}(k_{T+1}) * sum_{j >= 0} S'(j) v(1 + j),
+// where S' is the survival of the life aged x0 + 1 under k_{T+1} + h d'. X is a deterministic function of k_next, and
+// k_next is normal with mean k_T + d and variance sigma^2 + drift_se^2. Where X falls as k_next rises, which is
+// certain when no b_x is negative, its quantiles are exact and need no simulation: the quantile of X at level alpha
+// is X at the quantile of k_next at level 1 - alpha.
+inline double one_year_value(const LeeCarter& lc, double k_first, int n_increments, int age0,
+                             const std::vector<double>& discount, double k_next) {
+    const int H = horizon_for(lc, age0);
+    const double drift = (k_next - k_first) / (n_increments + 1.0);
+    double value = discount[0], survival = 1.0;
+    for (int t = 1; t < H; ++t) {
+        survival *= lc.survival_probability(age0 + t - 1, k_next + (t - 1) * drift);
+        value += survival * discount[static_cast<std::size_t>(t)];
+    }
+    return value;
+}
+
+// The same for a portfolio: sum_i amount_i X_{x_i}(k_next).
+inline double one_year_value(const LeeCarter& lc, double k_first, int n_increments, const PortfolioGroups& g,
+                             const std::vector<double>& discount, double k_next) {
+    double value = 0.0;
+    for (std::size_t j = 0; j < g.ages.size(); ++j)
+        value += g.totals[j] * one_year_value(lc, k_first, n_increments, g.ages[j], discount, k_next);
+    return value;
+}
+
+inline PortfolioGroups one_year_groups(const LeeCarter& lc, int n_increments, const std::vector<int>& ages,
+                                       const std::vector<double>& amounts, const std::vector<double>& discount) {
+    lc.validate();
+    PortfolioGroups g = group_by_age(lc, ages, amounts);
+    if (g.ages.back() >= lc.omega()) throw std::invalid_argument("ages must be below the closing age");
+    if (static_cast<int>(discount.size()) < horizon_for(lc, g.ages.front()))
+        throw std::invalid_argument("discount factors must cover the whole horizon");
+    if (n_increments < 1) throw std::invalid_argument("need n_increments >= 1");
+    return g;
+}
+
+struct OneYearRecalibration {
+    double best_estimate = 0.0;       // value at time 0 with the central projection k_{T+h} = k_T + h d
+    std::vector<double> value;        // value at time 0 after one simulated year and re-estimation of the drift
+    std::vector<double> k_next;       // simulated k_{T+1}
+    std::vector<double> drift_next;   // re-estimated drift
+};
+
+// Simulation of the one-year view for a portfolio; every member shares the scenario.
 inline OneYearRecalibration portfolio_one_year(const LeeCarter& lc, double k_first, int n_increments, const std::vector<int>& ages,
                                                const std::vector<double>& amounts, const std::vector<double>& discount,
                                                long long n_scenarios, std::uint64_t seed, int n_threads = 0) {
-    lc.validate();
-    const PortfolioGroups g = group_by_age(lc, ages, amounts);
-    OneYearRecalibration total;
-    total.value.assign(static_cast<std::size_t>(n_scenarios), 0.0);
+    const PortfolioGroups g = one_year_groups(lc, n_increments, ages, amounts, discount);
+    if (n_scenarios < 1) throw std::invalid_argument("need n_scenarios >= 1");
+
+    OneYearRecalibration out;
+    std::vector<double> k(horizon_for(lc, g.ages.front())), S(k.size() + 1);
+    for (std::size_t h = 0; h < k.size(); ++h) k[h] = lc.k_last + static_cast<double>(h + 1) * lc.drift;
     for (std::size_t j = 0; j < g.ages.size(); ++j) {
-        const OneYearRecalibration r = one_year_recalibration(lc, k_first, n_increments, g.ages[j], discount, n_scenarios, seed, n_threads);
-        total.best_estimate += g.totals[j] * r.best_estimate;
-        for (std::size_t s = 0; s < total.value.size(); ++s) total.value[s] += g.totals[j] * r.value[s];
-        if (j == 0) {
-            total.k_next = r.k_next;
-            total.drift_next = r.drift_next;
-        }
+        const int H = horizon_for(lc, g.ages[j]);
+        cohort_survival(lc, g.ages[j], k.data(), H, S.data());
+        out.best_estimate += g.totals[j] * annuity_due(S.data(), discount.data(), H);
     }
-    return total;
+    const std::size_t n = static_cast<std::size_t>(n_scenarios);
+    out.value.assign(n, 0.0);
+    out.k_next.assign(n, 0.0);
+    out.drift_next.assign(n, 0.0);
+    struct Work {};
+    for_each_scenario(n, n_threads, Work{}, [&](std::size_t s, Work&) {
+        Xoshiro256 rng(seed, s);
+        const double drift = lc.drift + lc.drift_se * rng.normal();
+        const double k_next = lc.k_last + drift + lc.sigma * rng.normal();
+        out.value[s] = one_year_value(lc, k_first, n_increments, g, discount, k_next);
+        out.k_next[s] = k_next;
+        out.drift_next[s] = (k_next - k_first) / (n_increments + 1.0);
+    });
+    return out;
+}
+
+// One-year view of an annuity-due of 1 per year to a life aged age0.
+inline OneYearRecalibration one_year_recalibration(const LeeCarter& lc, double k_first, int n_increments, int age0,
+                                                   const std::vector<double>& discount, long long n_scenarios,
+                                                   std::uint64_t seed, int n_threads = 0) {
+    return portfolio_one_year(lc, k_first, n_increments, {age0}, {1.0}, discount, n_scenarios, seed, n_threads);
 }
 
 }  // namespace lr

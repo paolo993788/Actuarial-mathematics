@@ -12,7 +12,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from . import require_cpp
+from . import require_cpp, simulation as sim
 from .simulation import ProjectionModel
 
 
@@ -76,3 +76,14 @@ def one_year_values(models: dict, members: pd.DataFrame, discount, n_scenarios=1
         values += out["value"]
         best += out["best_estimate"]
     return best, values
+
+
+def one_year_quantile(models: dict, members: pd.DataFrame, discount, level=0.995, indexation=0.0, parameter_uncertainty=True):
+    """Exact quantile of the portfolio value simulated by ``one_year_values`` (see simulation.one_year_quantile).
+
+    One standard normal variable drives the next period index of both sexes, so the values of the two groups are
+    comonotone and their quantiles add up (Dhaene et al., 2002).
+    """
+    v = indexed_discount(discount, indexation)
+    return sum(sim.one_year_quantile(models[sex], group["age"], v, level, group["pension"], parameter_uncertainty)
+               for sex, group in members.groupby("sex"))

@@ -8,7 +8,9 @@
 //   the deterministic Lee-Carter projection;
 // * exact identities (a consistent one-year recalibration reproduces the best estimate; a one-member portfolio
 //   reproduces the single-life simulation, stream for stream);
-// * the distribution of individual lifetimes against its exact mean and variance;
+// * the distribution of individual lifetimes against its exact mean and variance, and each draw of the lifetime
+//   sampler against a plain count;
+// * the simulated one-year values against their exact quantiles;
 // * results that must not depend on the number of threads;
 // * argument validation.
 // Statistical checks use four standard errors (two-sided type I error about 6e-5 each) with fixed seeds.
@@ -165,6 +167,22 @@ void test_parallel_for() {
     CHECK(rethrown);
 }
 
+void test_scenario_blocks() {
+    // Every scenario is visited once, whatever its position in the last block, with a work array owned by the block.
+    for (std::size_t n : {1u, 127u, 128u, 129u, 1000u}) {
+        std::vector<int> visits(n, 0);
+        std::vector<std::size_t> seen(n, 0);
+        lr::for_each_scenario(n, 4, std::vector<std::size_t>(1, 7), [&](std::size_t s, std::vector<std::size_t>& work) {
+            work[0] = s;
+            ++visits[s];
+            seen[s] = work[0];
+        });
+        bool once = true;
+        for (std::size_t s = 0; s < n; ++s) once = once && visits[s] == 1 && seen[s] == s;
+        CHECK(once);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ Lee-Carter
 
 void test_lee_carter_basics() {
@@ -281,32 +299,78 @@ void test_stochastic_projection() {
     CHECK(throws_invalid_argument([&] { lr::simulate_annuity(lc, 65, discount, 10, -1, 1); }));
 }
 
-void test_individual_lifetimes() {
-    // Deterministic mortality: the realised PV of one life is Y = sum_{t<=K} v(t) with P(K = t) = S(t) - S(t+1),
-    // whose mean is the annuity-due. The average over n lives is compared with the exact mean and variance.
+void test_lifetime_sampler() {
+    // K = number of t in 1..H with S(t) > u, counted one by one, for curves with flat stretches, ties at the borders
+    // of the guide cells, a sudden drop and an early underflow to zero.
     const lr::LeeCarter lc = gompertz_model(0.0, 0.0);
-    const int age0 = 75;
-    const std::vector<double> discount = flat_discount(0.03, 40);
-    const int H = lr::horizon_for(lc, age0);
-    std::vector<double> S(static_cast<std::size_t>(H) + 1, 0.0);
-    S[0] = 1.0;
-    for (int t = 0; t < H; ++t)
-        S[static_cast<std::size_t>(t) + 1] = S[static_cast<std::size_t>(t)] *
-            (1.0 - lc.death_probability(age0 + t, lc.k_last + (t + 1) * lc.drift));
-    CHECK(S[static_cast<std::size_t>(H)] == 0.0);  // closed table
-    double mean = 0.0, second = 0.0, cum = 0.0;
-    for (int t = 0; t < H; ++t) {
-        const std::size_t i = static_cast<std::size_t>(t);
-        cum += discount[i];
-        const double prob = S[i] - S[i + 1];
-        mean += prob * cum;
-        second += prob * cum * cum;
+    std::vector<double> path(51, -30.0), gompertz(52);
+    lr::cohort_survival(lc, 60, path.data(), 51, gompertz.data());
+    const std::vector<std::vector<double>> curves = {
+        gompertz, {1.0, 0.0}, {1.0, 1.0, 1.0, 0.5, 0.5, 0.25, 1.0 / 64.0, 0.0}, {1.0, 0.99, 1e-3, 1e-300, 0.0, 0.0, 0.0},
+        {1.0, 63.0 / 64.0, 62.5 / 64.0, 1.0 / 128.0, 0.0}};
+    lr::LifetimeSampler sampler;
+    for (const std::vector<double>& S : curves) {
+        const int H = static_cast<int>(S.size()) - 1;
+        sampler.reset(S.data(), H);
+        std::vector<double> draws = {0x1.0p-54, 0.5 * (S[1] + S[0]), 1.0 - 0x1.0p-53, 1.0};
+        for (int i = 1; i < 2048; ++i) draws.push_back(i / 2048.0);  // includes the borders of the 64 cells
+        for (double x : S)
+            for (double u : {x, std::nextafter(x, 0.0), std::nextafter(x, 1.0)})
+                if (u > 0.0) draws.push_back(u);
+        bool exact = true;
+        for (double u : draws) {
+            std::size_t count = 0;
+            for (int t = 1; t <= H; ++t) count += S[static_cast<std::size_t>(t)] > u ? 1u : 0u;
+            exact = exact && sampler(u) == count;
+        }
+        CHECK(exact);
     }
+}
+
+// Mean and variance of the realised present value Y = sum_{t<=K} v(t) of one life under the central projection, by
+// enumeration of the curtate lifetime K, with P(K = t) = S(t) - S(t + 1).
+struct Moments {
+    double mean = 0.0, variance = 0.0;
+};
+
+Moments realised_moments(const lr::LeeCarter& lc, int age0, const std::vector<double>& discount) {
+    double mean = 0.0, second = 0.0, cum = 0.0, S = 1.0;
+    for (int t = 0; t < lr::horizon_for(lc, age0); ++t) {
+        const double next = S * (1.0 - lc.death_probability(age0 + t, lc.k_last + (t + 1) * lc.drift));
+        cum += discount[static_cast<std::size_t>(t)];
+        mean += (S - next) * cum;
+        second += (S - next) * cum * cum;
+        S = next;
+    }
+    CHECK(S == 0.0);  // closed table
+    return {mean, second - mean * mean};
+}
+
+void test_individual_lifetimes() {
+    const std::vector<double> payments = lr::cumulative_discount({1.0, 0.5, 0.25, 0.125}, 3);
+    CHECK((payments == std::vector<double>{1.0, 1.5, 1.75}));
+    // Known mortality: the mean of Y is the annuity-due, and averages over many lives converge to it.
+    const lr::LeeCarter lc = gompertz_model(0.0, 0.0);
+    const std::vector<double> discount = flat_discount(0.03, 60);
     const long long n_lives = 200000;
-    const lr::AnnuitySimulation sim = lr::simulate_annuity(lc, age0, discount, 3, n_lives, 21, 3);
-    CHECK_CLOSE(sim.pv_systematic[0], mean, 1e-12);  // E[Y] is the annuity-due
-    const double se = std::sqrt((second - mean * mean) / static_cast<double>(n_lives));
-    for (double pv : sim.pv_portfolio) CHECK_CLOSE(pv, mean, 4.0 * se);
+    const Moments life = realised_moments(lc, 75, discount);
+    const lr::AnnuitySimulation sim = lr::simulate_annuity(lc, 75, discount, 3, n_lives, 21, 3);
+    CHECK_CLOSE(sim.pv_systematic[0], life.mean, 1e-12);
+    for (double pv : sim.pv_portfolio) CHECK_CLOSE(pv, life.mean, 4.0 * std::sqrt(life.variance / static_cast<double>(n_lives)));
+    // Members of different ages and amounts have independent lifetimes: their means and variances add up.
+    const std::vector<int> ages = {65, 95, 80, 65};
+    const std::vector<double> amounts = {1.0, 10.0, 4.0, 2.0};
+    const long long n = 40000;
+    const lr::PortfolioSimulation port = lr::simulate_portfolio(lc, ages, amounts, discount, n, true, 5);
+    Moments total;
+    for (std::size_t i = 0; i < ages.size(); ++i) {
+        const Moments member = realised_moments(lc, ages[i], discount);
+        total.mean += amounts[i] * member.mean;
+        total.variance += amounts[i] * amounts[i] * member.variance;
+    }
+    CHECK_CLOSE(port.pv_systematic[0], total.mean, 1e-11);
+    CHECK_CLOSE(mean_of(port.pv_realised), total.mean, 4.0 * std::sqrt(total.variance / static_cast<double>(n)));
+    CHECK_CLOSE(var_of(port.pv_realised), total.variance, 0.04 * total.variance);
 }
 
 // ------------------------------------------------------------------------------------------------ one-year view
@@ -336,6 +400,36 @@ void test_one_year_recalibration() {
     CHECK(drift_rule);
     CHECK(throws_invalid_argument([&] { lr::one_year_recalibration(lc, k_first, n_increments, 110, discount, 10, 1); }));
     CHECK(throws_invalid_argument([&] { lr::one_year_recalibration(lc, k_first, 0, 65, discount, 10, 1); }));
+}
+
+void test_one_year_quantiles() {
+    // The value after one year is a decreasing function X of k_{T+1} ~ N(k_T + d, sigma^2 + drift_se^2). The number of
+    // simulated values above X(k_T + d - z_p s) is therefore binomial with probability 1 - p.
+    const lr::LeeCarter lc = gompertz_model(1.0, 0.2);
+    const int n_increments = 30;
+    const double k_first = lc.k_last - n_increments * lc.drift;
+    const std::vector<double> discount = flat_discount(0.02, 60);
+    const long long n = 200000;
+    const lr::OneYearRecalibration sim = lr::one_year_recalibration(lc, k_first, n_increments, 65, discount, n, 17);
+    const double s = std::sqrt(lc.sigma * lc.sigma + lc.drift_se * lc.drift_se);
+    const double z[] = {-1.6448536269514722, 0.0, 2.5758293035489004}, p[] = {0.05, 0.5, 0.995};
+    for (int i = 0; i < 3; ++i) {
+        const double x = lr::one_year_value(lc, k_first, n_increments, 65, discount, lc.k_last + lc.drift - z[i] * s);
+        const auto above = std::count_if(sim.value.begin(), sim.value.end(), [&](double value) { return value > x; });
+        const double dn = static_cast<double>(n);
+        CHECK_CLOSE(static_cast<double>(above) / dn, 1.0 - p[i], 4.0 * std::sqrt(p[i] * (1.0 - p[i]) / dn));
+    }
+    bool decreasing = true;
+    double previous = lr::one_year_value(lc, k_first, n_increments, 65, discount, lc.k_last - 12.0);
+    for (double k = lc.k_last - 11.5; k < lc.k_last + 12.0; k += 0.5) {
+        const double value = lr::one_year_value(lc, k_first, n_increments, 65, discount, k);
+        decreasing = decreasing && value < previous;
+        previous = value;
+    }
+    CHECK(decreasing);
+    // One year before the closing age: X = v(0) + p(k) v(1).
+    CHECK_CLOSE(lr::one_year_value(lc, k_first, n_increments, 109, discount, -21.0),
+                discount[0] + (1.0 - lc.death_probability(109, -21.0)) * discount[1], 1e-15);
 }
 
 // ------------------------------------------------------------------------------------------------ portfolios
@@ -385,6 +479,10 @@ void test_portfolios() {
         weighted = weighted && std::abs(p1.value[s] - (4.0 * r65.value[s] + 2.0 * r80.value[s])) < 1e-12;
     CHECK(weighted);
     CHECK(p1.k_next == r65.k_next);
+    CHECK_CLOSE(lr::one_year_value(lc, k_first, 30, lr::one_year_groups(lc, 30, {65, 80, 65}, {1.0, 2.0, 3.0}, discount),
+                                   discount, p1.k_next[7]), p1.value[7], 0.0);
+    CHECK(throws_invalid_argument([&] { lr::one_year_groups(lc, 30, {65, 110}, {1.0, 1.0}, discount); }));
+    CHECK(throws_invalid_argument([&] { lr::one_year_groups(lc, 30, {65}, {1.0}, flat_discount(0.02, 10)); }));
 }
 
 }  // namespace
@@ -394,12 +492,15 @@ int main() {
     test_xoshiro_streams();
     test_uniform_and_normal_moments();
     test_parallel_for();
+    test_scenario_blocks();
     test_lee_carter_basics();
     test_constant_force_of_mortality();
     test_deterministic_projection_and_monotonicity();
     test_stochastic_projection();
+    test_lifetime_sampler();
     test_individual_lifetimes();
     test_one_year_recalibration();
+    test_one_year_quantiles();
     test_portfolios();
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
