@@ -88,7 +88,7 @@ inline void simulate_period_index(const LeeCarter& lc, Xoshiro256& rng, std::vec
 }
 
 // Curtate lifetimes by inversion of the survival function: K is the number of t in 1..H with S(t) > u, so that
-// P(K >= t) = S(t). A guide table (Chen and Asmundson, 1974) holds the smallest K of each of 64 equal cells of u;
+// P(K >= t) = S(t). A guide table (Chen and Asau, 1974) holds the smallest K of each of 64 equal cells of u;
 // starting from there, a draw needs about one comparison where a binary search needs six.
 class LifetimeSampler {
 public:
@@ -264,9 +264,9 @@ inline PortfolioSimulation simulate_portfolio(const LeeCarter& lc, const std::ve
 // Value at time 0 of an annuity-due of 1 per year after the observation of k_{T+1} = k_next:
 //     X = v(0) + p_{x0}(k_{T+1}) * sum_{j >= 0} S'(j) v(1 + j),
 // where S' is the survival of the life aged x0 + 1 under k_{T+1} + h d'. X is a deterministic function of k_next, and
-// k_next is normal with mean k_T + d and variance sigma^2 + drift_se^2. When no b_x is negative X decreases with
-// k_next, so that its quantiles are exact and need no simulation: the quantile of X at level alpha is X at the
-// quantile of k_next at level 1 - alpha.
+// k_next is normal with mean k_T + d and variance sigma^2 + drift_se^2. Where X falls as k_next rises, which is
+// certain when no b_x is negative, its quantiles are exact and need no simulation: the quantile of X at level alpha
+// is X at the quantile of k_next at level 1 - alpha.
 inline double one_year_value(const LeeCarter& lc, double k_first, int n_increments, int age0,
                              const std::vector<double>& discount, double k_next) {
     const int H = horizon_for(lc, age0);

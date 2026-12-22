@@ -84,10 +84,9 @@ class ProjectionModel:
     def best_estimate(self, age0: int, discount) -> float:
         return annuity_due(self.central_q(age0), discount)
 
-    def next_index_quantile(self, level, parameter_uncertainty=True):
-        """Quantile of the next period index, k_{T+1} ~ N(k_T + d, sigma^2 + s.e.(d)^2)."""
-        variance = self.rw.sigma**2 + (self.rw.drift_se**2 if parameter_uncertainty else 0.0)
-        return self.rw.k_last + self.rw.drift + np.sqrt(variance) * ndtri(np.asarray(level, dtype=float))
+    def next_index(self, z, parameter_uncertainty=True):
+        """Next period index k_{T+1} = k_T + d + s z for a standard normal z, with s^2 = sigma^2 + s.e.(d)^2."""
+        return self.rw.k_last + self.rw.drift + np.hypot(self.rw.sigma, self.rw.drift_se if parameter_uncertainty else 0.0) * z
 
     def _args(self, parameter_uncertainty: bool):
         return (self.age_min, self.ax, self.bx, self.rw.k_last, self.rw.drift, self.rw.sigma,
@@ -113,20 +112,25 @@ def one_year_recalibration(model: ProjectionModel, age0: int, discount, n_scenar
 def one_year_quantile(model: ProjectionModel, ages, discount, level=0.995, amounts=None, parameter_uncertainty=True):
     """Exact quantile of the value simulated by ``one_year_recalibration``.
 
-    After one year the annuity is worth a known function X of the next period index k_{T+1}, which is normal. X
-    decreases with k_{T+1} when no b_x is negative, so its quantile at `level` (a number or an array) is X at the
-    quantile of k_{T+1} at 1 - `level`: one valuation, without sampling error. `ages` is one age or the ages of the
-    members of a portfolio, who receive `amounts` per year (1 by default) and share the period index.
+    After one year the annuity is worth a known function X of the next period index k_{T+1}, which is normal, and X
+    falls when mortality rises: its quantile at `level` (a number or an array) is therefore X at the quantile of
+    k_{T+1} at 1 - `level`, one valuation without sampling error. `ages` is one age or the ages of the members of a
+    portfolio, who receive `amounts` per year (1 by default) and share the period index.
+
+    X is certain to fall with k_{T+1} when no b_x is negative. Fitted b_x can be slightly negative at the highest ages,
+    so the function checks that X falls over eight standard deviations on each side of the mean, and raises ValueError
+    if it does not.
     """
     core = require_cpp()
     ages = np.atleast_1d(np.asarray(ages, dtype=np.int32))
     amounts = np.ones(ages.size) if amounts is None else np.asarray(amounts, dtype=float)
-    if np.any(model.bx[ages.min() - model.age_min : -1] < 0):
-        raise ValueError("with a negative b_x the value need not decrease with k: use one_year_recalibration")
-    k_next = model.next_index_quantile(1.0 - np.asarray(level, dtype=float), parameter_uncertainty)
-    value = core.one_year_value(model.age_min, model.ax, model.bx, model.rw.k_first, model.rw.n_increments, ages,
-                                amounts, np.asarray(discount, dtype=float), np.atleast_1d(k_next))
-    return float(value[0]) if np.ndim(level) == 0 else value
+    z = np.concatenate([-ndtri(np.atleast_1d(np.asarray(level, dtype=float))), np.linspace(-8.0, 8.0, 65)])
+    value = core.one_year_value(model.age_min, model.ax, model.bx, model.rw.k_first, model.rw.n_increments, ages, amounts,
+                                np.asarray(discount, dtype=float), model.next_index(z, parameter_uncertainty))
+    quantile, profile = value[:-65], value[-65:]
+    if np.any(np.diff(profile) > 1e-12 * profile[0]):
+        raise ValueError("the value does not fall as k rises (negative b_x): use one_year_recalibration")
+    return float(quantile[0]) if np.ndim(level) == 0 else quantile
 
 
 # --------------------------------------------------------------------------- NumPy references

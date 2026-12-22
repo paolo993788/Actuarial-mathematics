@@ -127,9 +127,13 @@ def test_exact_one_year_quantiles_against_the_simulation(model, discount, parame
 def test_one_year_quantile_limiting_cases(model, discount):
     det = deterministic(model)
     np.testing.assert_allclose(sim.one_year_quantile(det, 65, discount, [0.01, 0.99]), det.best_estimate(65, discount), rtol=1e-12)
-    bx = model.bx.copy()
-    bx[70 - model.age_min] = -0.001
+    # Slightly negative b_x at the highest ages, as in the fit for Italian men, leave the value decreasing in k ...
+    bx, n, level = model.bx.copy(), 50_000, 0.995
+    bx[98 - model.age_min : 100 - model.age_min] = -0.002
     signs = sim.ProjectionModel(model.age_min, model.ax, bx, model.rw)
+    simulated = sim.one_year_recalibration(signs, 85, discount, n, seed=3)["value"]
+    below = (simulated <= sim.one_year_quantile(signs, 85, discount, level)).mean()
+    assert abs(below - level) < 4 * np.sqrt(level * (1 - level) / n)
+    # ... while a value that rises with k is refused.
     with pytest.raises(ValueError, match="negative b_x"):
-        sim.one_year_quantile(signs, 65, discount)
-    assert sim.one_year_quantile(signs, 75, discount) == sim.one_year_quantile(model, 75, discount)  # age 70 is behind
+        sim.one_year_quantile(sim.ProjectionModel(model.age_min, model.ax, -model.bx, model.rw), 65, discount)
