@@ -102,3 +102,34 @@ def test_one_year_recalibration_matches_numpy(model, discount):
     assert cpp["best_estimate"] == pytest.approx(ref["best_estimate"], rel=1e-13)
     for level in (0.005, 0.5, 0.995):
         assert np.quantile(cpp["value"], level) == pytest.approx(np.quantile(ref["value"], level), rel=1e-3)
+
+
+def test_one_year_value_matches_numpy_for_every_outcome(model, discount):
+    k_next = model.rw.k_last + np.linspace(-15.0, 15.0, 61)
+    for age in (55, 65, 85, 119):
+        cpp = core.one_year_value(model.age_min, model.ax, model.bx, model.rw.k_first, model.rw.n_increments,
+                                  np.array([age], np.int32), np.ones(1), discount, k_next)
+        np.testing.assert_allclose(cpp, sim.one_year_value_numpy(model, age, discount, k_next), rtol=1e-13)
+        assert np.all(np.diff(cpp) < 0)  # lower mortality, higher value
+
+
+@pytest.mark.parametrize("parameter_uncertainty", [True, False])
+def test_exact_one_year_quantiles_against_the_simulation(model, discount, parameter_uncertainty):
+    n, levels = 200_000, np.array([0.005, 0.5, 0.95, 0.995])
+    simulated = sim.one_year_recalibration(model, 65, discount, n, seed=12, parameter_uncertainty=parameter_uncertainty)["value"]
+    exact = sim.one_year_quantile(model, 65, discount, levels, parameter_uncertainty=parameter_uncertainty)
+    # The number of simulated values below an exact quantile is binomial.
+    below = (simulated[:, None] <= exact).mean(axis=0)
+    assert np.all(np.abs(below - levels) < 4 * np.sqrt(levels * (1 - levels) / n))
+    assert sim.one_year_quantile(model, 65, discount, 0.995, parameter_uncertainty=parameter_uncertainty) == exact[-1]
+
+
+def test_one_year_quantile_limiting_cases(model, discount):
+    det = deterministic(model)
+    np.testing.assert_allclose(sim.one_year_quantile(det, 65, discount, [0.01, 0.99]), det.best_estimate(65, discount), rtol=1e-12)
+    bx = model.bx.copy()
+    bx[70 - model.age_min] = -0.001
+    signs = sim.ProjectionModel(model.age_min, model.ax, bx, model.rw)
+    with pytest.raises(ValueError, match="negative b_x"):
+        sim.one_year_quantile(signs, 65, discount)
+    assert sim.one_year_quantile(signs, 75, discount) == sim.one_year_quantile(model, 75, discount)  # age 70 is behind

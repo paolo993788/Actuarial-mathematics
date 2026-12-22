@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.special import ndtri
 
 from . import require_cpp
 from .lee_carter import LeeCarterFit, RandomWalkDrift
@@ -83,6 +84,11 @@ class ProjectionModel:
     def best_estimate(self, age0: int, discount) -> float:
         return annuity_due(self.central_q(age0), discount)
 
+    def next_index_quantile(self, level, parameter_uncertainty=True):
+        """Quantile of the next period index, k_{T+1} ~ N(k_T + d, sigma^2 + s.e.(d)^2)."""
+        variance = self.rw.sigma**2 + (self.rw.drift_se**2 if parameter_uncertainty else 0.0)
+        return self.rw.k_last + self.rw.drift + np.sqrt(variance) * ndtri(np.asarray(level, dtype=float))
+
     def _args(self, parameter_uncertainty: bool):
         return (self.age_min, self.ax, self.bx, self.rw.k_last, self.rw.drift, self.rw.sigma,
                 self.rw.drift_se if parameter_uncertainty else 0.0)
@@ -102,6 +108,25 @@ def one_year_recalibration(model: ProjectionModel, age0: int, discount, n_scenar
     core = require_cpp()
     return core.one_year_recalibration(*model._args(parameter_uncertainty), model.rw.k_first, model.rw.n_increments,
                                        age0, np.asarray(discount, dtype=float), n_scenarios, seed, n_threads)
+
+
+def one_year_quantile(model: ProjectionModel, ages, discount, level=0.995, amounts=None, parameter_uncertainty=True):
+    """Exact quantile of the value simulated by ``one_year_recalibration``.
+
+    After one year the annuity is worth a known function X of the next period index k_{T+1}, which is normal. X
+    decreases with k_{T+1} when no b_x is negative, so its quantile at `level` (a number or an array) is X at the
+    quantile of k_{T+1} at 1 - `level`: one valuation, without sampling error. `ages` is one age or the ages of the
+    members of a portfolio, who receive `amounts` per year (1 by default) and share the period index.
+    """
+    core = require_cpp()
+    ages = np.atleast_1d(np.asarray(ages, dtype=np.int32))
+    amounts = np.ones(ages.size) if amounts is None else np.asarray(amounts, dtype=float)
+    if np.any(model.bx[ages.min() - model.age_min : -1] < 0):
+        raise ValueError("with a negative b_x the value need not decrease with k: use one_year_recalibration")
+    k_next = model.next_index_quantile(1.0 - np.asarray(level, dtype=float), parameter_uncertainty)
+    value = core.one_year_value(model.age_min, model.ax, model.bx, model.rw.k_first, model.rw.n_increments, ages,
+                                amounts, np.asarray(discount, dtype=float), np.atleast_1d(k_next))
+    return float(value[0]) if np.ndim(level) == 0 else value
 
 
 # --------------------------------------------------------------------------- NumPy references
@@ -135,20 +160,25 @@ def simulate_annuity_numpy(model: ProjectionModel, age0: int, discount, n_scenar
     return out
 
 
-def one_year_recalibration_numpy(model: ProjectionModel, age0: int, discount, n_scenarios=100_000, seed=12345,
-                                 parameter_uncertainty=True):
-    rng = np.random.default_rng(seed)
-    rw = model.rw
-    H = model.horizon(age0)
+def one_year_value_numpy(model: ProjectionModel, age0: int, discount, k_next):
+    """Value of the annuity once k_{T+1} = `k_next` is known and the drift has been re-estimated with it."""
+    rw, H, k1 = model.rw, model.horizon(age0), np.asarray(k_next, dtype=float)
     v = np.asarray(discount, dtype=float)[:H]
-    best = annuity_due(model.central_q(age0), v)
-    drift = rw.drift + (rw.drift_se if parameter_uncertainty else 0.0) * rng.standard_normal(n_scenarios)
-    k1 = rw.k_last + drift + rw.sigma * rng.standard_normal(n_scenarios)
     new_drift = (k1 - rw.k_first) / (rw.n_increments + 1)
     i0 = age0 - model.age_min
     p = np.exp(-np.exp(model.ax[i0] + model.bx[i0] * k1))
     future_k = k1[:, None] + new_drift[:, None] * np.arange(1, H)[None, :]
     q = _q_matrix(model, age0 + 1, future_k)
-    S = np.concatenate([np.ones((n_scenarios, 1)), np.cumprod(1.0 - q, axis=1)], axis=1)[:, : H - 1]
-    value = v[0] + p * (S @ v[1:H])
-    return {"best_estimate": best, "value": value, "k_next": k1, "drift_next": new_drift}
+    S = np.concatenate([np.ones((k1.size, 1)), np.cumprod(1.0 - q, axis=1)], axis=1)[:, : H - 1]
+    return v[0] + p * (S @ v[1:H])
+
+
+def one_year_recalibration_numpy(model: ProjectionModel, age0: int, discount, n_scenarios=100_000, seed=12345,
+                                 parameter_uncertainty=True):
+    rng = np.random.default_rng(seed)
+    rw = model.rw
+    drift = rw.drift + (rw.drift_se if parameter_uncertainty else 0.0) * rng.standard_normal(n_scenarios)
+    k1 = rw.k_last + drift + rw.sigma * rng.standard_normal(n_scenarios)
+    return {"best_estimate": annuity_due(model.central_q(age0), np.asarray(discount, dtype=float)[: model.horizon(age0)]),
+            "value": one_year_value_numpy(model, age0, discount, k1), "k_next": k1,
+            "drift_next": (k1 - rw.k_first) / (rw.n_increments + 1)}
