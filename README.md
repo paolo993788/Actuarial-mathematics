@@ -44,7 +44,7 @@ Mortality observations come from Eurostat. Future life expectancy, annuity capit
   <img alt="Share of the 99.5% value at risk of an annuity to Italian men aged 65 removed by a 10-year q-forward at age 75 on five population indices. If national deviations fade over time: Italy 87%, France 86%, 12 European peers 85%, Germany 71%, Netherlands 57%. If national deviations are permanent: Italy 51%, France 68%, 12 European peers 68%, Germany 52%, Netherlands 31%." src="docs/figures/index_hedge-light.png">
 </picture>
 
-The charts are drawn by `python -m longevity_risk.readme_figures` with the same data, model and seeds as the notebooks (light and dark variants in `docs/figures/`).
+The charts are drawn by `python -m longevity_risk.charts.readme` with the same data, model and seeds as the notebooks (light and dark variants in `docs/figures/`).
 
 [Figure generation and provenance](docs/figure-style.md#reproducing-the-figures)
 
@@ -76,11 +76,12 @@ flowchart TD
 
 | Component | Source | Responsibility |
 | :--- | :--- | :--- |
-| Data and mortality | [`data.py`](scripts/longevity_risk/longevity_risk/data.py), [`lee_carter.py`](scripts/longevity_risk/longevity_risk/lee_carter.py), [`multipopulation.py`](scripts/longevity_risk/longevity_risk/multipopulation.py) | Mortality data, estimation and coherent population projections. |
-| Valuation | [`curves.py`](scripts/longevity_risk/longevity_risk/curves.py), [`life_table.py`](scripts/longevity_risk/longevity_risk/life_table.py), [`portfolio.py`](scripts/longevity_risk/longevity_risk/portfolio.py) | Discounting, survival probabilities and annuity portfolios. |
-| Risk and capital | [`simulation.py`](scripts/longevity_risk/longevity_risk/simulation.py), [`solvency.py`](scripts/longevity_risk/longevity_risk/solvency.py) | Longevity simulations and capital requirements. |
+| Data | [`data/`](scripts/longevity_risk/longevity_risk/data) | One loader for each source (Eurostat, ECB) and synthetic stand-ins with the same functions. |
+| Mortality | [`life_table.py`](scripts/longevity_risk/longevity_risk/life_table.py), [`lee_carter.py`](scripts/longevity_risk/longevity_risk/lee_carter.py), [`projection.py`](scripts/longevity_risk/longevity_risk/projection.py), [`li_lee.py`](scripts/longevity_risk/longevity_risk/li_lee.py) | Life tables, Lee-Carter and Li-Lee models, projection of cohorts. |
+| Valuation | [`curves.py`](scripts/longevity_risk/longevity_risk/curves.py), [`simulation.py`](scripts/longevity_risk/longevity_risk/simulation.py), [`portfolio.py`](scripts/longevity_risk/longevity_risk/portfolio.py) | Discounting, Monte Carlo of annuities and of a fund of pensioners. |
+| Capital and transfer | [`solvency.py`](scripts/longevity_risk/longevity_risk/solvency.py), [`hedging.py`](scripts/longevity_risk/longevity_risk/hedging.py), [`buy_in.py`](scripts/longevity_risk/longevity_risk/buy_in.py) | Solvency II, hedges with index q-forwards, price of a pension buy-in. |
 | Numerical core | [C++ source](scripts/longevity_risk/cpp/) | Numerical kernels and native bindings. |
-| Visualisation | [`figstyle.py`](scripts/longevity_risk/longevity_risk/figstyle.py), [`readme_figures.py`](scripts/longevity_risk/longevity_risk/readme_figures.py) | Figure styling and reproducible research outputs. |
+| Figures | [`charts/`](scripts/longevity_risk/longevity_risk/charts) | Style, shared elements, one module with the figures of each notebook, and the figures of this page. |
 | Validation suite | [Python tests](tests/longevity_risk/), [C++ tests](scripts/longevity_risk/cpp/tests/), [benchmarks](scripts/longevity_risk/cpp/bench/) | Numerical and implementation checks, timings. |
 
 Implementation and installation details: [package documentation](scripts/longevity_risk/README.md).
@@ -107,12 +108,17 @@ The notebooks are stored with the outputs of a full run on official data (Decemb
 
 ```text
 .
-├── scripts/longevity_risk/   C++ engine (cpp/), Python package, build and dependency files
-├── notebooks/                case_studies/, mortality_projection/, longevity_risk/, r_crosschecks/ (R)
-├── tests/longevity_risk/     validation suite (pytest)
-├── docs/                     figure guide, README charts, project README template and publishing workflow
-├── data/                     download cache (ignored by Git) and small examples
-└── outputs/                  generated figures and tables (ignored by Git)
+├── notebooks/                     mortality_projection/, longevity_risk/, case_studies/, checks in R
+├── scripts/longevity_risk/        package, C++ engine (cpp/), dependency files and documentation
+│   └── longevity_risk/
+│       ├── data/                  one loader for each source, synthetic data
+│       ├── life_table.py ...      one module for each topic: mortality, valuation, capital
+│       ├── charts/                style, one module with the figures of each notebook, README figures
+│       └── notebook.py            start of a notebook, timings
+├── tests/longevity_risk/          one test file for each module
+├── docs/                          figure guide, project README template, publishing workflow
+├── data/                          download cache (ignored by Git) and small examples
+└── outputs/                       generated figures and tables (ignored by Git)
 ```
 
 ## Scope and roadmap
@@ -122,6 +128,7 @@ Implemented: survival models and life tables, financial mathematics of annuities
 ## Conventions
 
 - Each project documents its purpose, inputs, outputs and exact run command, following the [project README template](docs/script-template.md).
+- Notebooks tell, modules compute: a cell takes one step, the calculations are in the module of the topic and the figures in the module of `charts/` with the name of the notebook.
 - Formulas, assumptions, units of measure, interest-rate conventions and sources are stated explicitly.
 - Every new or modified calculation is checked against at least one known result and the relevant edge cases, with justified numerical tolerances.
 - Stochastic examples use a fixed, documented random seed.
@@ -129,7 +136,7 @@ Implemented: survival models and life tables, financial mathematics of annuities
 
 ## Development workflow
 
-Changes follow the [publishing workflow](docs/publishing.md). Every pull request runs the [CI workflow](.github/workflows/ci.yml): lint, the Python tests on Python 3.10-3.12, the C++ tests with GCC and Clang and under sanitizers, and every Python notebook offline on synthetic data. The [`CLAUDE.md`](CLAUDE.md) file provides project instructions for [Claude Code](https://claude.com/claude-code), so that AI-assisted contributions meet the same standards.
+Changes follow the [publishing workflow](docs/publishing.md). Every pull request runs the [CI workflow](.github/workflows/ci.yml): layout and lint of the code (`ruff.toml`), the Python tests on Python 3.10-3.12, the C++ tests with GCC and Clang and under sanitizers, and every Python notebook offline on synthetic data. The [`CLAUDE.md`](CLAUDE.md) file provides project instructions for [Claude Code](https://claude.com/claude-code), so that AI-assisted contributions meet the same standards.
 
 ## Disclaimer
 

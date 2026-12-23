@@ -1,20 +1,16 @@
-"""Lee-Carter mortality model: estimation and time-series model for k_t.
+"""Lee-Carter model of mortality and random walk of its period index.
 
-Model for the central death rate m(x, t) at age x (last birthday) in
-calendar year t:
+The central death rate m(x, t) at age x in the calendar year t follows
 
     ln m(x, t) = a_x + b_x k_t,   with sum_x b_x = 1 and sum_t k_t = 0.
 
-Two estimators are provided:
+There are two estimators:
 
-* ``fit_svd``: the original least-squares fit of Lee and Carter (1992) by
-  singular value decomposition of the centred log-rates;
-* ``fit_poisson``: the Poisson log-bilinear maximum-likelihood fit of
-  Brouhns, Denuit and Vermunt (2002), D(x, t) ~ Poisson(E(x, t) m(x, t)),
-  which weights each cell by its number of deaths.
+- `fit_svd`: least squares on the log-rates, by singular value decomposition (Lee and Carter, 1992);
+- `fit_poisson`: maximum likelihood with D(x, t) ~ Poisson(E(x, t) m(x, t)), which weights every
+  cell by its deaths (Brouhns, Denuit and Vermunt, 2002).
 
-The period index is projected with a random walk with drift,
-k_t = k_{t-1} + d + sigma * eps_t (``RandomWalkDrift``).
+The period index is projected with a random walk with drift, `RandomWalkDrift`.
 """
 
 from __future__ import annotations
@@ -23,135 +19,135 @@ from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
+from scipy.special import xlogy
+
+# --------------------------------------------------------------------------- estimation
 
 
 @dataclass
 class LeeCarterFit:
+    """Parameters by age and by calendar year; `kt` is missing in the years left out of the fit."""
+
     ages: np.ndarray
     years: np.ndarray
     ax: np.ndarray
     bx: np.ndarray
-    kt: np.ndarray            # NaN for years excluded from the fit
-    method: str
-    loglik: float = np.nan    # Poisson log-likelihood without the constant term (Poisson fit only)
-    deviance: float = np.nan
+    kt: np.ndarray
+    deviance: float = np.nan  # of the Poisson fit
     iterations: int = 0
 
     @property
-    def fitted_years(self) -> np.ndarray:
-        return self.years[~np.isnan(self.kt)]
+    def degrees_of_freedom(self) -> int:
+        """Fitted cells less the free parameters: a_x, b_x and k_t under two constraints."""
+        ages, years = self.ages.size, np.isfinite(self.kt).sum()
+        return int(ages * years - (2 * ages + years - 2))
 
     def log_rates(self) -> pd.DataFrame:
-        """Fitted ln m(x, t) as an age x year table."""
-        return pd.DataFrame(self.ax[:, None] + self.bx[:, None] * self.kt[None, :], index=self.ages, columns=self.years)
-
-
-def _normalise(ax, bx, kt, mask):
-    """Impose sum(b) = 1 and sum(k) = 0 over the fitted years, leaving a + b k unchanged."""
-    scale = bx.sum()
-    bx = bx / scale
-    kt = kt * scale
-    k_mean = kt[mask].mean()
-    return ax + bx * k_mean, bx, kt - k_mean
+        """Fitted ln m(x, t) by age and year."""
+        values = self.ax[:, None] + self.bx[:, None] * self.kt
+        return pd.DataFrame(values, index=self.ages, columns=self.years)
 
 
 def fit_svd(log_m: pd.DataFrame) -> LeeCarterFit:
-    """Classical Lee-Carter fit by SVD of the centred log death rates (ages x years)."""
+    """Least-squares fit of the log death rates, a table by age and year."""
     values = log_m.to_numpy(dtype=float)
     if not np.isfinite(values).all():
         raise ValueError("log death rates must be finite (no zero or missing rates)")
-    ax = values.mean(axis=1)
+    ax = values.mean(axis=1)  # the index of the centred log-rates has sum zero
     u, s, vt = np.linalg.svd(values - ax[:, None], full_matrices=False)
-    bx, kt = u[:, 0], s[0] * vt[0]
-    ax, bx, kt = _normalise(ax, bx, kt, np.ones(kt.size, dtype=bool))
-    return LeeCarterFit(log_m.index.to_numpy(), log_m.columns.to_numpy(), ax, bx, kt, "svd")
+    scale = u[:, 0].sum()
+    bx, kt = u[:, 0] / scale, scale * s[0] * vt[0]
+    return LeeCarterFit(log_m.index.to_numpy(), log_m.columns.to_numpy(), ax, bx, kt)
 
 
-def _poisson_loglik(D, Dhat, w):
-    return float(np.sum(w * (D * np.log(Dhat) - Dhat)))
+def fit_poisson(
+    deaths: pd.DataFrame,
+    exposures: pd.DataFrame,
+    fit_years=None,
+    offset=None,
+    tol=1e-10,
+    max_iter=2000,
+) -> LeeCarterFit:
+    """Poisson maximum-likelihood fit, from tables by age and year.
 
-
-def poisson_deviance_residuals(deaths: pd.DataFrame, exposures: pd.DataFrame, fit: LeeCarterFit) -> pd.DataFrame:
-    D = deaths.to_numpy(dtype=float)
-    Dhat = exposures.to_numpy(dtype=float) * np.exp(fit.log_rates().to_numpy())
-    with np.errstate(divide="ignore", invalid="ignore"):
-        term = np.where(D > 0, D * np.log(D / Dhat), 0.0)
-    dev = 2.0 * (term - (D - Dhat))
-    return pd.DataFrame(np.sign(D - Dhat) * np.sqrt(np.maximum(dev, 0.0)), index=deaths.index, columns=deaths.columns)
-
-
-def fit_poisson(deaths: pd.DataFrame, exposures: pd.DataFrame, fit_years=None, max_iter=2000, tol=1e-10,
-                offset=None) -> LeeCarterFit:
-    """Poisson maximum-likelihood Lee-Carter fit (Brouhns, Denuit and Vermunt, 2002).
-
-    Parameters are updated one block at a time with Newton steps (a_x, then
-    k_t, then b_x) until no fitted log-rate a_x + b_x k_t changes by more
-    than ``tol`` in an iteration. Years not in ``fit_years`` receive zero
-    weight and their k_t is reported as NaN (for example to exclude pandemic
-    years). An optional ``offset`` (ages x years, added to the log-rate) fits
-    ln m = offset + a_x + b_x k_t, as in the second stage of the Li-Lee model;
-    the returned parameters then describe the deviation from the offset.
+    a_x, k_t and b_x take turns in Newton steps until no fitted log-rate changes by more than `tol`
+    in an iteration. Without `fit_years` every year counts; the years left out, for example those of
+    a pandemic, have a missing k_t. An `offset`, by age and year, is added to the log-rate: the
+    parameters then describe the deviation from it, as in the second stage of the Li-Lee model.
     """
     if not (deaths.index.equals(exposures.index) and deaths.columns.equals(exposures.columns)):
         raise ValueError("deaths and exposures must have the same ages and years")
-    D = deaths.to_numpy(dtype=float)
-    E = exposures.to_numpy(dtype=float)
     years = deaths.columns.to_numpy()
-    mask = np.ones(years.size, dtype=bool) if fit_years is None else np.isin(years, list(fit_years))
-    if mask.sum() < 3:
+    fitted = np.isin(years, years if fit_years is None else list(fit_years))
+    if fitted.sum() < 3:
         raise ValueError("at least three calendar years are needed")
-    if not (np.isfinite(D[:, mask]).all() and np.isfinite(E[:, mask]).all() and (E[:, mask] > 0).all()):
-        raise ValueError("deaths and exposures must be finite, with positive exposures, in the fitted years")
-    w = np.broadcast_to(mask.astype(float), D.shape)
-    D0 = np.where(mask, D, 0.0)
-    off = np.zeros_like(D) if offset is None else np.asarray(offset, dtype=float).reshape(D.shape)
-    E0 = np.where(mask, E * np.exp(np.where(mask, off, 0.0)), 1.0)   # offset folded into the exposure
+    D, E = (table.to_numpy(dtype=float)[:, fitted] for table in (deaths, exposures))
+    if not (np.isfinite(D).all() and np.isfinite(E).all() and (E > 0).all()):
+        raise ValueError("deaths and exposures must be finite, with positive exposures")
+    if offset is not None:
+        E = E * np.exp(np.asarray(offset, dtype=float)[:, fitted])
+    start = fit_svd(pd.DataFrame(np.log((D + 0.5) / E), deaths.index, years[fitted]))
+    ax, bx, kt = start.ax, start.bx, start.kt
 
-    # Starting values from the SVD fit of smoothed crude rates.
-    start = fit_svd(pd.DataFrame(np.log((D0[:, mask] + 0.5) / E0[:, mask]), index=deaths.index, columns=years[mask]))
-    ax, bx = start.ax.copy(), start.bx.copy()
-    kt = np.zeros(years.size)
-    kt[mask] = start.kt
+    def log_rates():
+        return ax[:, None] + bx[:, None] * kt
 
-    def fitted():
-        return E0 * np.exp(ax[:, None] + bx[:, None] * kt[None, :])
-
-    eta = ax[:, None] + bx[:, None] * kt[None, :]
-    iterations = 0
+    latest = log_rates()
     for iterations in range(1, max_iter + 1):
-        Dhat = fitted()
-        ax = ax + np.sum(w * (D0 - Dhat), axis=1) / np.sum(w * Dhat, axis=1)
-        Dhat = fitted()
-        with np.errstate(divide="ignore", invalid="ignore"):  # zero weight in excluded years
-            step = np.sum(w * (D0 - Dhat) * bx[:, None], axis=0) / np.sum(w * Dhat * bx[:, None] ** 2, axis=0)
-        kt = np.where(mask, kt + step, kt)
-        k_mean = kt[mask].mean()
-        kt = np.where(mask, kt - k_mean, kt)
-        ax = ax + bx * k_mean
-        Dhat = fitted()
-        bx = bx + np.sum(w * (D0 - Dhat) * kt[None, :], axis=1) / np.sum(w * Dhat * kt[None, :] ** 2, axis=1)
-        new_eta = ax[:, None] + bx[:, None] * kt[None, :]
-        change = np.max(np.abs(new_eta - eta)[:, mask])
-        eta = new_eta
-        if change < tol:
+        expected = E * np.exp(latest)
+        ax = ax + (D - expected).sum(axis=1) / expected.sum(axis=1)
+        expected = E * np.exp(log_rates())
+        kt = kt + bx @ (D - expected) / (bx**2 @ expected)
+        ax, kt = ax + bx * kt.mean(), kt - kt.mean()
+        expected = E * np.exp(log_rates())
+        bx = bx + (D - expected) @ kt / (expected @ kt**2)
+        previous, latest = latest, log_rates()
+        if np.abs(latest - previous).max() < tol:
             break
-    loglik = _poisson_loglik(D0, fitted(), w)
-    ax, bx, kt = _normalise(ax, bx, kt, mask)
-    kt = np.where(mask, kt, np.nan)
-    fit = LeeCarterFit(deaths.index.to_numpy(), years, ax, bx, kt, "poisson", loglik, np.nan, iterations)
-    residuals = poisson_deviance_residuals(deaths.loc[:, mask], exposures.loc[:, mask] * np.exp(off[:, mask]),
-                                           LeeCarterFit(fit.ages, years[mask], ax, bx, kt[mask], "poisson"))
-    fit.deviance = float(np.sum(residuals.to_numpy() ** 2))
-    return fit
+    index = np.full(years.size, np.nan)
+    index[fitted] = kt * bx.sum()
+    deviance = _deviance_terms(D, E * np.exp(latest)).sum()
+    parameters = (ax, bx / bx.sum(), index)
+    return LeeCarterFit(deaths.index.to_numpy(), years, *parameters, float(deviance), iterations)
 
 
-@dataclass
+# --------------------------------------------------------------------------- goodness of fit
+
+
+def _deviance_terms(deaths, expected) -> np.ndarray:
+    """Contribution of every cell to the Poisson deviance."""
+    return 2.0 * np.maximum(xlogy(deaths, deaths / expected) - (deaths - expected), 0.0)
+
+
+def level_deviance(deaths, exposures, offset=0.0) -> float:
+    """Deviance of the model ln m = a_x + offset, whose best a_x has a closed form."""
+    D = np.asarray(deaths, dtype=float)
+    E = np.asarray(exposures, dtype=float) * np.exp(offset)
+    expected = E * (D.sum(axis=1) / E.sum(axis=1))[:, None]
+    return float(_deviance_terms(D, expected).sum())
+
+
+def deviance_residuals(
+    deaths: pd.DataFrame, exposures: pd.DataFrame, fit: LeeCarterFit
+) -> pd.DataFrame:
+    """Square roots of the terms of the deviance, positive with more deaths than expected.
+
+    They are about standard normal if the model is correct, and missing in the years left out of the
+    fit.
+    """
+    expected = exposures * np.exp(fit.log_rates().to_numpy())
+    return np.sign(deaths - expected) * np.sqrt(_deviance_terms(deaths, expected))
+
+
+# --------------------------------------------------------------------------- period index
+
+
+@dataclass(frozen=True)
 class RandomWalkDrift:
-    """Random walk with drift for k_t, estimated on the available years.
+    """Random walk with drift k_t = k_{t-1} + d + sigma e_t, with standard normal e_t.
 
-    With consecutive years, d = (k_last - k_first) / n and sigma^2 is the
-    sample variance of the increments; gaps (excluded years) are handled by
-    treating an increment over g years as N(g d, g sigma^2).
+    Between consecutive years d is the mean of the increments and sigma their standard deviation. An
+    increment over a gap of g years, left by years without an estimate, counts as N(g d, g sigma^2).
     """
 
     drift: float
@@ -164,32 +160,23 @@ class RandomWalkDrift:
 
     @property
     def n_increments(self) -> int:
+        """Years between the first and the last value of the index."""
         return self.last_year - self.first_year
 
     @classmethod
-    def from_kt(cls, years, kt) -> "RandomWalkDrift":
-        years = np.asarray(years)
+    def from_kt(cls, years, kt) -> RandomWalkDrift:
+        """Estimate on the years in which the index is known."""
         kt = np.asarray(kt, dtype=float)
-        ok = ~np.isnan(kt)
-        y, k = years[ok].astype(int), kt[ok]
-        gaps = np.diff(y)
-        increments = np.diff(k)
-        total = y[-1] - y[0]
-        drift = (k[-1] - k[0]) / total
-        sigma2 = np.sum((increments - gaps * drift) ** 2 / gaps) / (increments.size - 1)
-        sigma = float(np.sqrt(sigma2))
-        return cls(float(drift), sigma, sigma / np.sqrt(total), float(k[0]), float(k[-1]), int(y[0]), int(y[-1]))
+        known = np.isfinite(kt)
+        years, kt = np.asarray(years, dtype=int)[known], kt[known]
+        gaps, increments = np.diff(years), np.diff(kt)
+        total = years[-1] - years[0]
+        drift = (kt[-1] - kt[0]) / total
+        variance = np.sum((increments - gaps * drift) ** 2 / gaps) / (increments.size - 1)
+        sigma = float(np.sqrt(variance))
+        ends = float(kt[0]), float(kt[-1]), int(years[0]), int(years[-1])
+        return cls(float(drift), sigma, float(sigma / np.sqrt(total)), *ends)
 
     def central_path(self, horizon: int) -> np.ndarray:
-        """Median projection k_{T+h} = k_T + h d for h = 1..horizon."""
+        """Median projection k_T + h d for h = 1, ..., `horizon`."""
         return self.k_last + self.drift * np.arange(1, horizon + 1)
-
-    def prediction_interval(self, horizon: int, level=0.95, parameter_uncertainty=True):
-        """Gaussian prediction interval of k_{T+h}, including drift uncertainty if requested."""
-        from scipy import stats
-
-        h = np.arange(1, horizon + 1)
-        var = h * self.sigma**2 + (h * self.drift_se) ** 2 * parameter_uncertainty
-        z = stats.norm.ppf(0.5 + level / 2)
-        centre = self.central_path(horizon)
-        return centre - z * np.sqrt(var), centre + z * np.sqrt(var)

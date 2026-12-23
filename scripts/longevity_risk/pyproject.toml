@@ -15,5 +15,5 @@ dependencies = [
     "pandas>=2.0",
 ]
 
-[tool.setuptools]
-packages = ["longevity_risk"]
+[tool.setuptools.packages.find]
+include = ["longevity_risk*"]
